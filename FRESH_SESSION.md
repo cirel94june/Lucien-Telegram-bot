@@ -8,8 +8,10 @@ For configured chats (including their topics):
 - Only conversation events at or after the boundary enter model context.
 - Hub window recovery still works for new messages after a restart.
 - Gist history reads/writes and startup imports are skipped; old archives remain intact.
-- Automatic Hub recall uses `/api/memory/recall` memory objects, not the mixed
-  gateway context containing raw turns, corridor summaries, dreams and continuity.
+- Automatic Hub recall uses `/api/memory/recall` memory objects. A separate
+  `/api/gateway/continuity` request may add only trusted raw turns from another
+  platform, within Hub's existing continuity window. It does not include pre-boundary
+  raw history from the destination Telegram chat, corridor summaries, dreams or todos.
   Gist identity, relationship, milestones and vocabulary remain available; rolling
   conversation summaries are excluded. Long-term memories are not deleted.
 - Cross-window context remains enabled under existing privacy rules. Both source
