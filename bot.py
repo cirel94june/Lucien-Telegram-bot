@@ -460,7 +460,7 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
 
     if worker.is_alive():
         print(f"[HUB-WARN] context hard timeout after 8s chat={chat_id}; reply continues")
-        return None, ""
+        return (None, "", None) if include_ack else (None, "")
     value = result_box.get("value", (None, "", None))
     if not isinstance(value, (tuple, list)):
         value = (None, "", None)
