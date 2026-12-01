@@ -275,7 +275,7 @@ HUB_CONTEXT_STATE = {"busy": False}
 def _hub_get_context_network(user_message, recent_messages=None, chat_id="", chat_type=""):
     """调 Memory Hub gateway 获取记忆注入文本 + 记忆活动摘要，超时重试1次"""
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
-        return None, ""
+        return None, "", None
     if session_boundary.active(chat_id):
         # Keep the fresh-session boundary: no pre-reset Telegram raw history,
         # corridor, dreams or todos. A separate narrow endpoint may add only
@@ -335,34 +335,25 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
             except Exception as exc:
                 print(f"[HUB-WARN] fresh-session memory recall unavailable: {type(exc).__name__}")
 
+        # Defer acknowledgement until the model has completed a reply with this context.
+        # Receiving the HTTP body alone is not end-to-end delivery.
+        continuity_ack = None
         if continuity_text and continuity_last_id is not None:
-            # The Hub only consumes the one-shot handoff after this bot confirms
-            # it received the block. If this tiny ack fails, the next turn may
-            # safely receive the same block again instead of losing it silently.
-            try:
-                ack_response = requests.post(
-                    f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity/ack",
-                    headers=_hub_headers(),
-                    json={
-                        "ai_id": AI_ID,
-                        "chat_id": str(chat_id),
-                        "platform": "telegram",
-                        "last_id": continuity_last_id,
-                    },
-                    timeout=(0.5, 1),
-                )
-                ack_response.raise_for_status()
-            except Exception as exc:
-                print(f"[HUB-WARN] fresh-session continuity acknowledgement unavailable: {type(exc).__name__}")
+            continuity_ack = {
+                "ai_id": AI_ID,
+                "chat_id": str(chat_id),
+                "platform": "telegram",
+                "last_id": continuity_last_id,
+            }
 
         parts = [part for part in (continuity_text, memory_text) if part]
         if not parts:
-            return None, ""
+            return None, "", None
         print(
             f"[SESSION] memory-only recall chat={chat_id} memories={len(lines)} "
             f"cross_platform={bool(continuity_text)}"
         )
-        return "\n\n".join(parts), ""
+        return "\n\n".join(parts), "", continuity_ack
 
     payload = {
         "user_message": user_message[:1000],
@@ -383,7 +374,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
             )
             if resp.status_code == 200:
                 data = resp.json()
-                return data.get("inject_text", ""), data.get("recall_summary", "")
+                return data.get("inject_text", ""), data.get("recall_summary", ""), None
             print(f"[HUB] context failed: HTTP {resp.status_code} {resp.text[:200]}")
             break
         except requests.exceptions.Timeout:
@@ -393,19 +384,49 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         except Exception as e:
             print(f"[HUB-ERROR] context call failed for chat {chat_id}: {e}")
             break
-    return None, ""
+    return None, "", None
 
 
-def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""):
+def hub_ack_continuity(metadata):
+    """Acknowledge continuity only after the receiving model has completed a reply."""
+    if not isinstance(metadata, dict):
+        return False
+    ai_id = metadata.get("ai_id")
+    chat_id = metadata.get("chat_id")
+    platform = metadata.get("platform")
+    last_id = metadata.get("last_id")
+    if (not ai_id or ai_id != AI_ID or not str(chat_id or "").strip()
+            or platform != "telegram" or type(last_id) is not int or last_id <= 0):
+        return False
+    try:
+        response = requests.post(
+            f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity/ack",
+            headers=_hub_headers(),
+            json={"ai_id": ai_id, "chat_id": str(chat_id),
+                  "platform": platform, "last_id": last_id},
+            timeout=(0.5, 1),
+        )
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("acknowledged") is not True:
+            print("[HUB-WARN] fresh-session continuity acknowledgement was not accepted")
+            return False
+        return True
+    except Exception as exc:
+        print(f"[HUB-WARN] fresh-session continuity acknowledgement unavailable: {type(exc).__name__}")
+        return False
+
+
+def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type="", include_ack=False):
     """Give Hub one bounded chance; never let recall hold a Telegram reply."""
     recent_messages = lock_guard.without_ai_locks(recent_messages) if recent_messages else recent_messages
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
-        return None, ""
+        return (None, "", None) if include_ack else (None, "")
 
     with HUB_CONTEXT_STATE_LOCK:
         if HUB_CONTEXT_STATE["busy"]:
             print(f"[HUB-WARN] context already in flight; skip recall for chat={chat_id}")
-            return None, ""
+            return (None, "", None) if include_ack else (None, "")
         HUB_CONTEXT_STATE["busy"] = True
 
     result_box = {}
@@ -440,7 +461,16 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
     if worker.is_alive():
         print(f"[HUB-WARN] context hard timeout after 8s chat={chat_id}; reply continues")
         return None, ""
-    return result_box.get("value", (None, ""))
+    value = result_box.get("value", (None, "", None))
+    if not isinstance(value, (tuple, list)):
+        value = (None, "", None)
+    if len(value) < 2:
+        value = (None, "", None)
+    elif len(value) == 2:
+        value = (value[0], value[1], None)
+    else:
+        value = (value[0], value[1], value[2])
+    return value if include_ack else value[:2]
 
 
 def hub_post_process(user_message, ai_response, chat_id="", chat_type="", reply_reason=""):
