@@ -203,6 +203,38 @@ class FreshSessionTest(unittest.TestCase):
             load.assert_called_once_with("123")
             self.assertIn("KEPT_MEMORY", call.call_args.args[0])
 
+    def test_proactive_continuity_ack_happens_after_model_generation(self):
+        ack = {"ai_id": "lucien", "chat_id": "123", "platform": "telegram", "last_id": 321}
+        order = []
+
+        def generate(*args, **kwargs):
+            order.append("model")
+            return "Hello again."
+
+        def acknowledge(metadata):
+            order.append("ack")
+            self.assertEqual(metadata, ack)
+            return True
+
+        with mock.patch.object(bot, "load_history", return_value=[]), \
+                mock.patch.object(bot, "fetch_memory", return_value="CORE_IDENTITY"), \
+                mock.patch.object(bot, "hub_get_context", return_value=("KEPT_MEMORY", "", ack)), \
+                mock.patch.object(bot, "_call_ai_simple", side_effect=generate), \
+                mock.patch.object(bot, "hub_ack_continuity", side_effect=acknowledge), \
+                mock.patch.object(bot, "_proactive_text_complete", return_value=True):
+            self.assertEqual(bot.generate_moment_text("123"), "Hello again.")
+        self.assertEqual(order, ["model", "ack"])
+
+    def test_proactive_continuity_is_not_acknowledged_when_model_fails(self):
+        ack = {"ai_id": "lucien", "chat_id": "123", "platform": "telegram", "last_id": 321}
+        with mock.patch.object(bot, "load_history", return_value=[]), \
+                mock.patch.object(bot, "fetch_memory", return_value="CORE_IDENTITY"), \
+                mock.patch.object(bot, "hub_get_context", return_value=("KEPT_MEMORY", "", ack)), \
+                mock.patch.object(bot, "_call_ai_simple", return_value=None), \
+                mock.patch.object(bot, "hub_ack_continuity") as acknowledge:
+            self.assertEqual(bot.generate_moment_text("123"), "")
+        acknowledge.assert_not_called()
+
     def test_configuration_is_explicit_and_timezone_aware(self):
         with mock.patch.dict(os.environ, {"FRESH_SESSION_STARTS": '{"123":"2026-10-27T10:00:00+08:00"}'}):
             self.assertEqual(boundary.load_starts(), {"123": self.cutoff})
