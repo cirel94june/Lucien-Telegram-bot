@@ -279,7 +279,29 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
     if session_boundary.active(chat_id):
         # Keep the fresh-session boundary: no pre-reset Telegram raw history,
         # corridor, dreams or todos. A separate narrow endpoint may add only
-        # trusted raw continuity from another platform.
+        # trusted raw continuity from another platform. Both calls must fit
+        # inside hub_get_context's hard 8-second reply budget.
+        continuity_text = ""
+        try:
+            response = requests.post(
+                f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity",
+                headers=_hub_headers(),
+                json={
+                    "ai_id": AI_ID,
+                    "chat_id": str(chat_id),
+                    "chat_type": chat_type,
+                    "platform": "telegram",
+                    "boundary_after": session_boundary.STARTS.get(str(chat_id)),
+                },
+                timeout=(1, 2),
+            )
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict) and isinstance(data.get("inject_text"), str):
+                continuity_text = data["inject_text"]
+        except Exception as exc:
+            print(f"[HUB-WARN] fresh-session continuity unavailable: {type(exc).__name__}")
+
         lines = []
         memory_text = ""
         try:
@@ -287,7 +309,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                 f"{MEMORY_HUB_URL.rstrip('/')}/api/memory/recall",
                 headers=_hub_headers(),
                 params={"q": user_message[:1000], "ai_id": AI_ID, "top_k": 3},
-                timeout=(3, 5),
+                timeout=(1, 2),
             )
             response.raise_for_status()
             rows = response.json().get("results", [])
@@ -302,27 +324,6 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         except Exception as exc:
             print(f"[HUB-WARN] fresh-session memory recall unavailable: {type(exc).__name__}")
 
-        continuity_text = ""
-        try:
-            response = requests.post(
-                f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity",
-                headers=_hub_headers(),
-                json={
-                    "ai_id": AI_ID,
-                    "chat_id": str(chat_id),
-                    "chat_type": chat_type,
-                    "platform": "telegram",
-                    "boundary_after": session_boundary.STARTS.get(str(chat_id)),
-                },
-                timeout=(3, 5),
-            )
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, dict) and isinstance(data.get("inject_text"), str):
-                continuity_text = data["inject_text"]
-        except Exception as exc:
-            print(f"[HUB-WARN] fresh-session continuity unavailable: {type(exc).__name__}")
-
         parts = [part for part in (continuity_text, memory_text) if part]
         if not parts:
             return None, ""
@@ -331,6 +332,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
             f"cross_platform={bool(continuity_text)}"
         )
         return "\n\n".join(parts), ""
+
     payload = {
         "user_message": user_message[:1000],
         "ai_id": AI_ID,
