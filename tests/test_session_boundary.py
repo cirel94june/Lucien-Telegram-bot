@@ -101,6 +101,8 @@ class FreshSessionTest(unittest.TestCase):
             self.assertEqual(payload["chat_type"], "private")
             self.assertEqual(payload["platform"], "telegram")
             self.assertEqual(payload["boundary_after"], self.cutoff)
+            self.assertEqual(post.call_args.kwargs["timeout"], (1, 2))
+            self.assertEqual(get.call_args.kwargs["timeout"], (1, 2))
 
     def test_fresh_session_can_use_raw_continuity_without_any_memory_object(self):
         memory_response = mock.Mock()
