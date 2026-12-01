@@ -69,6 +69,13 @@ class HubCaptureAckTest(unittest.TestCase):
         ])
         self.assertEqual(post.call_count, 2)
 
+    def test_permanent_hub_rejection_is_not_retried(self):
+        post, sleep = self._run_capture([
+            _response({"status": "error", "error": "invalid_message"}),
+        ])
+        self.assertEqual(post.call_count, 1)
+        sleep.assert_not_called()
+
     def test_unrecognized_ack_without_event_id_is_not_retried(self):
         post, sleep = self._run_capture([
             _response({"status": "unexpected"}),
