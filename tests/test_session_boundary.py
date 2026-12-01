@@ -147,9 +147,9 @@ class FreshSessionTest(unittest.TestCase):
         with mock.patch.object(
                 bot.requests, "post",
                 side_effect=[continuity_response, RuntimeError("ack lost")]) as post, \
-                mock.patch.object(bot.requests, "get", return_value=memory_response), \\
-                mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"), \\
-                mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"), \\
+                mock.patch.object(bot.requests, "get", return_value=memory_response), \
+                mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"), \
+                mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"), \
                 mock.patch.object(bot, "AI_ID", "lucien"):
             text, _ = bot.hub_get_context("hello", chat_id="123", chat_type="private")
         self.assertIn("CROSS_PLATFORM_DELIVERED", text)
