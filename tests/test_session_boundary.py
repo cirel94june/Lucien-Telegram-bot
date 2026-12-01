@@ -80,7 +80,7 @@ class FreshSessionTest(unittest.TestCase):
         continuity_response = mock.Mock()
         continuity_response.json.return_value = {
             "inject_text": "CROSS_PLATFORM_RAW",
-            "continuity": {"platform": "aionshome"},
+            "continuity": {"platform": "aionshome", "last_id": 321},
         }
         with mock.patch.object(bot.requests, "get", return_value=memory_response) as get, \
                 mock.patch.object(bot.requests, "post", return_value=continuity_response) as post, \
@@ -94,14 +94,21 @@ class FreshSessionTest(unittest.TestCase):
             self.assertNotIn("INACTIVE", text)
             self.assertEqual(get.call_args.kwargs["params"]["ai_id"], "lucien")
             self.assertTrue(get.call_args.args[0].endswith("/api/memory/recall"))
-            self.assertTrue(post.call_args.args[0].endswith("/api/gateway/continuity"))
-            payload = post.call_args.kwargs["json"]
+            self.assertEqual(len(post.call_args_list), 2)
+            continuity_call, ack_call = post.call_args_list
+            self.assertTrue(continuity_call.args[0].endswith("/api/gateway/continuity"))
+            payload = continuity_call.kwargs["json"]
             self.assertEqual(payload["ai_id"], "lucien")
             self.assertEqual(payload["chat_id"], "123")
             self.assertEqual(payload["chat_type"], "private")
             self.assertEqual(payload["platform"], "telegram")
             self.assertEqual(payload["boundary_after"], self.cutoff)
-            self.assertEqual(post.call_args.kwargs["timeout"], (1, 2))
+            self.assertEqual(continuity_call.kwargs["timeout"], (1, 2))
+            self.assertTrue(ack_call.args[0].endswith("/api/gateway/continuity/ack"))
+            self.assertEqual(ack_call.kwargs["json"], {
+                "ai_id": "lucien", "chat_id": "123", "platform": "telegram", "last_id": 321,
+            })
+            self.assertEqual(ack_call.kwargs["timeout"], (0.5, 1))
             self.assertEqual(get.call_args.kwargs["timeout"], (1, 2))
 
     def test_fresh_session_can_use_raw_continuity_without_any_memory_object(self):
@@ -128,6 +135,26 @@ class FreshSessionTest(unittest.TestCase):
             text, _ = bot.hub_get_context("hello", chat_id="123", chat_type="private")
             self.assertIn("KEPT_MEMORY", text)
             self.assertNotIn("CROSS_PLATFORM", text)
+
+    def test_continuity_ack_failure_keeps_the_received_context(self):
+        memory_response = mock.Mock()
+        memory_response.json.return_value = {"results": []}
+        continuity_response = mock.Mock()
+        continuity_response.json.return_value = {
+            "inject_text": "CROSS_PLATFORM_DELIVERED",
+            "continuity": {"last_id": 987},
+        }
+        with mock.patch.object(
+                bot.requests, "post",
+                side_effect=[continuity_response, RuntimeError("ack lost")]) as post, \\
+                mock.patch.object(bot.requests, "get", return_value=memory_response), \\
+                mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"), \\
+                mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"), \\
+                mock.patch.object(bot, "AI_ID", "lucien"):
+            text, _ = bot.hub_get_context("hello", chat_id="123", chat_type="private")
+        self.assertIn("CROSS_PLATFORM_DELIVERED", text)
+        self.assertEqual(len(post.call_args_list), 2)
+        self.assertTrue(post.call_args_list[1].args[0].endswith("/api/gateway/continuity/ack"))
 
     def test_normal_gateway_context_identifies_telegram_platform(self):
         response = mock.Mock(status_code=200)
