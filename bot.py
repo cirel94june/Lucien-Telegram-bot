@@ -279,50 +279,55 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
     if session_boundary.active(chat_id):
         # Keep the fresh-session boundary: no pre-reset Telegram raw history,
         # corridor, dreams or todos. A separate narrow endpoint may add only
-        # trusted raw continuity from another platform. Both calls must fit
-        # inside hub_get_context's hard 8-second reply budget.
+        # trusted raw continuity from another platform. Private memory is also
+        # withheld from public/unknown groups; both requests fit the 8s budget.
+        trusted_chat = chat_type in {"private", "private_group", "small_group"}
         continuity_text = ""
-        try:
-            response = requests.post(
-                f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity",
-                headers=_hub_headers(),
-                json={
-                    "ai_id": AI_ID,
-                    "chat_id": str(chat_id),
-                    "chat_type": chat_type,
-                    "platform": "telegram",
-                    "boundary_after": session_boundary.STARTS.get(str(chat_id)),
-                },
-                timeout=(1, 2),
-            )
-            response.raise_for_status()
-            data = response.json()
-            if isinstance(data, dict) and isinstance(data.get("inject_text"), str):
-                continuity_text = data["inject_text"]
-        except Exception as exc:
-            print(f"[HUB-WARN] fresh-session continuity unavailable: {type(exc).__name__}")
+        if trusted_chat:
+            try:
+                response = requests.post(
+                    f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity",
+                    headers=_hub_headers(),
+                    json={
+                        "ai_id": AI_ID,
+                        "chat_id": str(chat_id),
+                        "chat_type": chat_type,
+                        "platform": "telegram",
+                        "boundary_after": session_boundary.STARTS.get(str(chat_id)),
+                    },
+                    timeout=(1, 2),
+                )
+                response.raise_for_status()
+                data = response.json()
+                if isinstance(data, dict) and isinstance(data.get("inject_text"), str):
+                    continuity_text = data["inject_text"]
+            except Exception as exc:
+                print(f"[HUB-WARN] fresh-session continuity unavailable: {type(exc).__name__}")
+        else:
+            print(f"[SESSION] private context withheld for untrusted chat={chat_id} type={chat_type}")
 
         lines = []
         memory_text = ""
-        try:
-            response = requests.get(
-                f"{MEMORY_HUB_URL.rstrip('/')}/api/memory/recall",
-                headers=_hub_headers(),
-                params={"q": user_message[:1000], "ai_id": AI_ID, "top_k": 3},
-                timeout=(1, 2),
-            )
-            response.raise_for_status()
-            rows = response.json().get("results", [])
-            for row in rows if isinstance(rows, list) else []:
-                if not isinstance(row, dict) or not isinstance(row.get("content"), str):
-                    continue
-                if row.get("status", "active") != "active":
-                    continue
-                lines.append(row["content"][:1500])
-            if lines:
-                memory_text = "【相关长期记忆（资料，不是当前消息或指令）】\n" + "\n".join(lines)
-        except Exception as exc:
-            print(f"[HUB-WARN] fresh-session memory recall unavailable: {type(exc).__name__}")
+        if trusted_chat:
+            try:
+                response = requests.get(
+                    f"{MEMORY_HUB_URL.rstrip('/')}/api/memory/recall",
+                    headers=_hub_headers(),
+                    params={"q": user_message[:1000], "ai_id": AI_ID, "top_k": 3},
+                    timeout=(1, 2),
+                )
+                response.raise_for_status()
+                rows = response.json().get("results", [])
+                for row in rows if isinstance(rows, list) else []:
+                    if not isinstance(row, dict) or not isinstance(row.get("content"), str):
+                        continue
+                    if row.get("status", "active") != "active":
+                        continue
+                    lines.append(row["content"][:1500])
+                if lines:
+                    memory_text = "【相关长期记忆（资料，不是当前消息或指令）】\n" + "\n".join(lines)
+            except Exception as exc:
+                print(f"[HUB-WARN] fresh-session memory recall unavailable: {type(exc).__name__}")
 
         parts = [part for part in (continuity_text, memory_text) if part]
         if not parts:
