@@ -563,11 +563,16 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
                     acknowledgement = response.json()
                 except Exception:
                     acknowledgement = None
-                if (isinstance(acknowledgement, dict)
-                        and acknowledgement.get("status") in _HUB_CAPTURE_SUCCESS_STATUSES):
-                    return
+                if isinstance(acknowledgement, dict):
+                    status = acknowledgement.get("status")
+                    if status in _HUB_CAPTURE_SUCCESS_STATUSES:
+                        return
+                    if status == "error" and acknowledgement.get("error") != "raw_vault_write_failed":
+                        # A permanent business rejection will not improve by replaying the same turn.
+                        print("[HUB] capture rejected by Hub")
+                        return
                 if attempt + 1 < attempts:
-                    print("[HUB-WARN] capture business acknowledgement missing or negative; retrying with stable event id")
+                    print("[HUB-WARN] capture business acknowledgement missing or retryable; retrying with stable event id")
                     time.sleep(0.25)
                     continue
                 print("[HUB-WARN] capture business acknowledgement not confirmed")
