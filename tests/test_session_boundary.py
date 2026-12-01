@@ -172,27 +172,28 @@ class FreshSessionTest(unittest.TestCase):
                     boundary.load_starts()
 
 
+
     def test_fresh_session_untrusted_group_skips_private_memory_and_continuity(self):
-        with mock.patch.object(bot.requests, "get") as get, \\
-                mock.patch.object(bot.requests, "post") as post, \\
-                mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"), \\
-                mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"), \\
-                mock.patch.object(bot, "AI_ID", "lucien"):
-            text, _ = bot.hub_get_context("hello", chat_id="-456", chat_type="big_group")
-            self.assertIsNone(text)
-            get.assert_not_called()
-            post.assert_not_called()
+        with mock.patch.object(bot.requests, "get") as get:
+            with mock.patch.object(bot.requests, "post") as post:
+                with mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"):
+                    with mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"):
+                        with mock.patch.object(bot, "AI_ID", "lucien"):
+                            text, _ = bot.hub_get_context("hello", chat_id="-456", chat_type="big_group")
+        self.assertIsNone(text)
+        get.assert_not_called()
+        post.assert_not_called()
 
     def test_fresh_session_small_group_can_use_private_continuity(self):
         response = mock.Mock()
         response.json.return_value = {"inject_text": "PRIVATE_GROUP_CONTINUITY"}
-        with mock.patch.object(bot.requests, "post", return_value=response) as post, \\
-                mock.patch.object(bot.requests, "get") as get, \\
-                mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"), \\
-                mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"), \\
-                mock.patch.object(bot, "AI_ID", "lucien"):
-            text, _ = bot.hub_get_context("hello", chat_id="-456", chat_type="small_group")
-            self.assertIn("PRIVATE_GROUP_CONTINUITY", text)
-            self.assertTrue(post.call_args.args[0].endswith("/api/gateway/continuity"))
-            self.assertEqual(post.call_args.kwargs["json"]["chat_type"], "small_group")
-            get.assert_called_once()
+        with mock.patch.object(bot.requests, "post", return_value=response) as post:
+            with mock.patch.object(bot.requests, "get") as get:
+                with mock.patch.object(bot, "MEMORY_HUB_URL", "https://hub.invalid"):
+                    with mock.patch.object(bot, "MEMORY_HUB_SECRET", "test"):
+                        with mock.patch.object(bot, "AI_ID", "lucien"):
+                            text, _ = bot.hub_get_context("hello", chat_id="-456", chat_type="small_group")
+        self.assertIn("PRIVATE_GROUP_CONTINUITY", text)
+        self.assertTrue(post.call_args.args[0].endswith("/api/gateway/continuity"))
+        self.assertEqual(post.call_args.kwargs["json"]["chat_type"], "small_group")
+        get.assert_called_once()
