@@ -510,9 +510,14 @@ def hub_post_process(user_message, ai_response, chat_id="", chat_type="", reply_
     return ""
 
 
+_HUB_CAPTURE_SUCCESS_STATUSES = frozenset({
+    "buffered", "extracted", "extracting_async", "duplicate", "logged_only",
+})
+
+
 def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=None,
                     message_id="", sender_id="", sender_type="", thread_id="", reply_to_id=""):
-    """调 Memory Hub 对话捕获（后台调用）"""
+    """Capture a Telegram turn; verify Hub's business ack and retry once with the same event id."""
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
         return
     if lock_guard.is_lock_refusal(ai_response):
@@ -525,28 +530,56 @@ def hub_capture_log(user_message, ai_response, chat_id="", message_timestamp=Non
             chat_type = "private_group"
         else:
             chat_type = "public_group"
-        response = requests.post(
-            f"{MEMORY_HUB_URL.rstrip('/')}/api/capture/log",
-            headers=_hub_headers(),
-            json={
-                "user_message": user_message[:2000],
-                "ai_response": ai_response[:2000],
-                "ai_id": AI_ID,
-                "platform": "telegram",
-                "chat_id": cid,
-                "chat_type": chat_type,
-                "message_timestamp": message_timestamp,
-                "message_id": str(message_id or ""),
-                "sender_id": str(sender_id or ""),
-                "sender_type": str(sender_type or ""),
-                "thread_id": str(thread_id or ""),
-                "reply_to_id": str(reply_to_id or ""),
-            },
-            timeout=10,
-        )
-        response.raise_for_status()
-    except Exception as e:
-        print(f"[HUB] capture error: {type(e).__name__}")
+        event_id = str(message_id or "")
+        payload = {
+            "user_message": user_message[:2000],
+            "ai_response": ai_response[:2000],
+            "ai_id": AI_ID,
+            "platform": "telegram",
+            "chat_id": cid,
+            "chat_type": chat_type,
+            "message_timestamp": message_timestamp,
+            "message_id": event_id,
+            "sender_id": str(sender_id or ""),
+            "sender_type": str(sender_type or ""),
+            "thread_id": str(thread_id or ""),
+            "reply_to_id": str(reply_to_id or ""),
+        }
+        # The normal Telegram message path supplies message_id. Reusing it makes a
+        # retry safe: if Hub stored the turn but its response was lost, it returns
+        # "duplicate" instead of writing a second raw event. Synthetic messages
+        # without an id are deliberately not retried because they are not idempotent.
+        attempts = 2 if event_id else 1
+        for attempt in range(attempts):
+            try:
+                response = requests.post(
+                    f"{MEMORY_HUB_URL.rstrip('/')}/api/capture/log",
+                    headers=_hub_headers(),
+                    json=payload,
+                    timeout=10,
+                )
+                response.raise_for_status()
+                try:
+                    acknowledgement = response.json()
+                except Exception:
+                    acknowledgement = None
+                if (isinstance(acknowledgement, dict)
+                        and acknowledgement.get("status") in _HUB_CAPTURE_SUCCESS_STATUSES):
+                    return
+                if attempt + 1 < attempts:
+                    print("[HUB-WARN] capture business acknowledgement missing or negative; retrying with stable event id")
+                    time.sleep(0.25)
+                    continue
+                print("[HUB-WARN] capture business acknowledgement not confirmed")
+                return
+            except Exception as error:
+                if attempt + 1 < attempts:
+                    print(f"[HUB-WARN] capture transport failed ({type(error).__name__}); retrying with stable event id")
+                    time.sleep(0.25)
+                    continue
+                print(f"[HUB] capture error: {type(error).__name__}")
+    except Exception as error:
+        print(f"[HUB] capture error: {type(error).__name__}")
 
 
 def _send_memory_notify(chat_id, recall_summary, store_summary):
