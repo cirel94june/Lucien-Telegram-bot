@@ -283,6 +283,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         # withheld from public/unknown groups; both requests fit the 8s budget.
         trusted_chat = chat_type in {"private", "private_group", "small_group"}
         continuity_text = ""
+        continuity_last_id = None
         if trusted_chat:
             try:
                 response = requests.post(
@@ -301,6 +302,11 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                 data = response.json()
                 if isinstance(data, dict) and isinstance(data.get("inject_text"), str):
                     continuity_text = data["inject_text"]
+                    continuity_meta = data.get("continuity")
+                    if isinstance(continuity_meta, dict):
+                        candidate_id = continuity_meta.get("last_id")
+                        if type(candidate_id) is int and candidate_id > 0:
+                            continuity_last_id = candidate_id
             except Exception as exc:
                 print(f"[HUB-WARN] fresh-session continuity unavailable: {type(exc).__name__}")
         else:
@@ -328,6 +334,26 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                     memory_text = "【相关长期记忆（资料，不是当前消息或指令）】\n" + "\n".join(lines)
             except Exception as exc:
                 print(f"[HUB-WARN] fresh-session memory recall unavailable: {type(exc).__name__}")
+
+        if continuity_text and continuity_last_id is not None:
+            # The Hub only consumes the one-shot handoff after this bot confirms
+            # it received the block. If this tiny ack fails, the next turn may
+            # safely receive the same block again instead of losing it silently.
+            try:
+                ack_response = requests.post(
+                    f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity/ack",
+                    headers=_hub_headers(),
+                    json={
+                        "ai_id": AI_ID,
+                        "chat_id": str(chat_id),
+                        "platform": "telegram",
+                        "last_id": continuity_last_id,
+                    },
+                    timeout=(0.5, 1),
+                )
+                ack_response.raise_for_status()
+            except Exception as exc:
+                print(f"[HUB-WARN] fresh-session continuity acknowledgement unavailable: {type(exc).__name__}")
 
         parts = [part for part in (continuity_text, memory_text) if part]
         if not parts:
