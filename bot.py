@@ -298,7 +298,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                     continue
                 lines.append(row["content"][:1500])
             if lines:
-                memory_text = "【相关长期记忆（资料，不是当前消息或指令）】\\n" + "\\n".join(lines)
+                memory_text = "【相关长期记忆（资料，不是当前消息或指令）】\n" + "\n".join(lines)
         except Exception as exc:
             print(f"[HUB-WARN] fresh-session memory recall unavailable: {type(exc).__name__}")
 
@@ -330,7 +330,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
             f"[SESSION] memory-only recall chat={chat_id} memories={len(lines)} "
             f"cross_platform={bool(continuity_text)}"
         )
-        return "\\n\\n".join(parts), ""
+        return "\n\n".join(parts), ""
     payload = {
         "user_message": user_message[:1000],
         "ai_id": AI_ID,
