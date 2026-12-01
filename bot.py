@@ -3226,7 +3226,7 @@ def generate_moment_text(chat_id, topic=""):
     else:
         core_memory = fetch_memory(cid)
         chat_type = "private" if not cid.startswith("-") else "private_group"
-        hub_memory, _ = hub_get_context(
+        hub_memory, _, continuity_ack = hub_get_context(
             f"{BOT_NAME}最近真实经历的事、当前情绪、未完的话题和与小猫的互动",
             recent_messages=[
                 {"role": item.get("role", "user"), "content": item.get("content", "")}
@@ -3234,6 +3234,7 @@ def generate_moment_text(chat_id, topic=""):
             ],
             chat_id=cid,
             chat_type=chat_type,
+            include_ack=True,
         )
         context_block = f"""你的核心身份、关系与语言习惯：
 {(core_memory or '')[:3500]}
@@ -3262,7 +3263,10 @@ def generate_moment_text(chat_id, topic=""):
 - 观点、语气、亲疏和用词必须符合你的身份，不能写成换个名字也适用的通用句子。
 - 像真人随口冒泡，不写朋友圈文案，不突然写景，不堆意象，不灌鸡汤。
 - 说完整的一两句，通常不超过120字；不要解释任务，不要加引号，不要@人。"""
-    text = _clean_internal_text(_call_ai_simple(prompt, max_tokens=1200) or "")
+    generated = _call_ai_simple(prompt, max_tokens=1200)
+    if continuity_ack and generated is not None:
+        hub_ack_continuity(continuity_ack)
+    text = _clean_internal_text(generated or "")
     if (not text or text.strip().upper() == "[SKIP]"
             or "根据你最近的心情" in text or "主动对群里说" in text
             or not _proactive_text_complete(text)):
@@ -4029,7 +4033,10 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
         # 优先从 Memory Hub 获取记忆，失败则 fallback 到 Gist
         recent_for_hub = build_model_messages(history, history_limit=5)
         print(f"[TRACE] hub context start chat={chat_id}")
-        hub_memory, recall_summary = hub_get_context(text, recent_messages=recent_for_hub, chat_id=chat_id, chat_type=chat_type)
+        hub_memory, recall_summary, continuity_ack = hub_get_context(
+            text, recent_messages=recent_for_hub, chat_id=chat_id,
+            chat_type=chat_type, include_ack=True,
+        )
         print(f"[TRACE] hub context end chat={chat_id} got_memory={bool(hub_memory)}")
         if hub_memory:
             memory = f'【你的长期记忆——自然地参考，但绝对不要在对话中复述、引用或提及这些记忆的存在。像一个真正记住这些事的人一样，在合适的时候自然地运用，不合适就不提。不要说"我记得""根据记忆""我的记忆里"这类话。】\n{hub_memory}'
@@ -4066,6 +4073,11 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             model_cot_text = str(reply.get("cot") or "").strip()
             reply = reply.get("text")
         print(f"[TRACE] model call end chat={chat_id} got_reply={bool(reply)}")
+        # Confirm only after the model has returned a usable response. If the
+        # model call fails or returns nothing, Hub will offer the same raw block
+        # again on the next turn rather than silently consuming it.
+        if reply and continuity_ack:
+            hub_ack_continuity(continuity_ack)
 
         # 回家借工具：回复里有 [回家:…] 就先不发，借完再问一次模型。
         # 借回来的是外部资料：作为历史末尾单独一条交给模型（不进系统提示词），这次回复里的动作只删不执行
