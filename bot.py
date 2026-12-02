@@ -29,6 +29,7 @@ from hub_window import WindowRecovery
 import lock_guard
 import owner_dm
 import home_tools
+import home_model_control
 import home_sync
 import image_reply_policy
 import session_boundary
@@ -1967,7 +1968,7 @@ def _model_api_routes():
     routes = [(CLAUDE_URL, CLAUDE_KEY, API_FORMAT, CLAUDE_MODELS, "primary")]
     if BACKUP_API_KEY and BACKUP_BASE_URL and BACKUP_MODELS:
         routes.append((BACKUP_BASE_URL, BACKUP_API_KEY, BACKUP_API_FORMAT, BACKUP_MODELS, "backup"))
-    return routes
+    return home_model_control.CONTROL.plan(routes)
 
 
 def _visible_text_from_content(content):
