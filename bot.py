@@ -272,7 +272,7 @@ HUB_CONTEXT_STATE_LOCK = Lock()
 HUB_CONTEXT_STATE = {"busy": False}
 
 
-def _hub_get_context_network(user_message, recent_messages=None, chat_id="", chat_type=""):
+def _hub_get_context_network(user_message, recent_messages=None, chat_id="", chat_type="", background=False):
     """调 Memory Hub gateway 获取记忆注入文本 + 记忆活动摘要，超时重试1次"""
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
         return None, "", None
@@ -284,7 +284,8 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         trusted_chat = chat_type in {"private", "private_group", "small_group"}
         continuity_text = ""
         continuity_last_id = None
-        if trusted_chat:
+        continuity_token = None
+        if trusted_chat and not background:
             try:
                 response = requests.post(
                     f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity",
@@ -304,12 +305,15 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                     continuity_text = data["inject_text"]
                     continuity_meta = data.get("continuity")
                     if isinstance(continuity_meta, dict):
+                        token = continuity_meta.get("delivery_token")
+                        if isinstance(token, str) and 0 < len(token) <= 128:
+                            continuity_token = token
                         candidate_id = continuity_meta.get("last_id")
                         if type(candidate_id) is int and candidate_id > 0:
                             continuity_last_id = candidate_id
             except Exception as exc:
                 print(f"[HUB-WARN] fresh-session continuity unavailable: {type(exc).__name__}")
-        else:
+        elif not trusted_chat:
             print(f"[SESSION] private context withheld for untrusted chat={chat_id} type={chat_type}")
 
         lines = []
@@ -338,7 +342,11 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         # Defer acknowledgement until the model has completed a reply with this context.
         # Receiving the HTTP body alone is not end-to-end delivery.
         continuity_ack = None
-        if continuity_text and continuity_last_id is not None:
+        if continuity_text and continuity_token:
+            continuity_ack = {"ai_id": AI_ID, "chat_id": str(chat_id),
+                              "platform": "telegram", "chat_type": chat_type,
+                              "delivery_token": continuity_token}
+        elif continuity_text and continuity_last_id is not None:
             continuity_ack = {
                 "ai_id": AI_ID,
                 "chat_id": str(chat_id),
@@ -362,6 +370,9 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         "chat_id": str(chat_id),
         "chat_type": chat_type,
         "platform": "telegram",
+        "background": bool(background),
+        "defer_continuity": bool(not background and chat_id
+                                 and chat_type in {"private", "private_group", "small_group"}),
     }
     for attempt in range(2):
         try:
@@ -374,7 +385,15 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
             )
             if resp.status_code == 200:
                 data = resp.json()
-                return data.get("inject_text", ""), data.get("recall_summary", ""), None
+                text = data.get("inject_text", "")
+                meta = data.get("continuity")
+                token = meta.get("delivery_token") if isinstance(meta, dict) else None
+                ack = None
+                if (payload["defer_continuity"] and isinstance(text, str) and text.strip()
+                        and isinstance(token, str) and 0 < len(token) <= 128):
+                    ack = {"ai_id": AI_ID, "chat_id": str(chat_id), "platform": "telegram",
+                           "chat_type": chat_type, "delivery_token": token}
+                return text, data.get("recall_summary", ""), ack
             print(f"[HUB] context failed: HTTP {resp.status_code} {resp.text[:200]}")
             break
         except requests.exceptions.Timeout:
@@ -395,15 +414,25 @@ def hub_ack_continuity(metadata):
     chat_id = metadata.get("chat_id")
     platform = metadata.get("platform")
     last_id = metadata.get("last_id")
-    if (not ai_id or ai_id != AI_ID or not str(chat_id or "").strip()
-            or platform != "telegram" or type(last_id) is not int or last_id <= 0):
+    if not ai_id or ai_id != AI_ID or not str(chat_id or "").strip() or platform != "telegram":
+        return False
+    token = metadata.get("delivery_token")
+    payload = {"ai_id": ai_id, "chat_id": str(chat_id), "platform": platform}
+    if token is not None:
+        chat_type = metadata.get("chat_type")
+        if (not isinstance(token, str) or not 0 < len(token) <= 128
+                or chat_type not in {"private", "private_group", "small_group"}):
+            return False
+        payload.update(chat_type=chat_type, delivery_token=token)
+    elif type(last_id) is int and last_id > 0:
+        payload["last_id"] = last_id  # compatible with previous fresh-session gateway
+    else:
         return False
     try:
         response = requests.post(
             f"{MEMORY_HUB_URL.rstrip('/')}/api/gateway/continuity/ack",
             headers=_hub_headers(),
-            json={"ai_id": ai_id, "chat_id": str(chat_id),
-                  "platform": platform, "last_id": last_id},
+            json=payload,
             timeout=(0.5, 1),
         )
         response.raise_for_status()
@@ -417,7 +446,7 @@ def hub_ack_continuity(metadata):
         return False
 
 
-def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type="", include_ack=False):
+def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type="", include_ack=False, background=False):
     """Give Hub one bounded chance; never let recall hold a Telegram reply."""
     recent_messages = lock_guard.without_ai_locks(recent_messages) if recent_messages else recent_messages
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
@@ -439,9 +468,10 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
                     recent_messages=recent_messages,
                     chat_id=chat_id,
                     chat_type=chat_type,
+                    **({"background": True} if background else {}),
                 )
             except TypeError as exc:
-                if "chat_type" not in str(exc):
+                if background or "chat_type" not in str(exc):
                     raise
                 result_box["value"] = _hub_get_context_network(
                     user_message,
@@ -3264,7 +3294,7 @@ def generate_moment_text(chat_id, topic=""):
     else:
         core_memory = fetch_memory(cid)
         chat_type = "private" if not cid.startswith("-") else "private_group"
-        hub_memory, _, continuity_ack = hub_get_context(
+        hub_memory, _, _ = hub_get_context(
             f"{BOT_NAME}最近真实经历的事、当前情绪、未完的话题和与小猫的互动",
             recent_messages=[
                 {"role": item.get("role", "user"), "content": item.get("content", "")}
@@ -3272,7 +3302,7 @@ def generate_moment_text(chat_id, topic=""):
             ],
             chat_id=cid,
             chat_type=chat_type,
-            include_ack=True,
+            include_ack=True, background=True,
         )
         context_block = f"""你的核心身份、关系与语言习惯：
 {(core_memory or '')[:3500]}
@@ -3302,8 +3332,6 @@ def generate_moment_text(chat_id, topic=""):
 - 像真人随口冒泡，不写朋友圈文案，不突然写景，不堆意象，不灌鸡汤。
 - 说完整的一两句，通常不超过120字；不要解释任务，不要加引号，不要@人。"""
     generated = _call_ai_simple(prompt, max_tokens=1200)
-    if continuity_ack and generated is not None:
-        hub_ack_continuity(continuity_ack)
     text = _clean_internal_text(generated or "")
     if (not text or text.strip().upper() == "[SKIP]"
             or "根据你最近的心情" in text or "主动对群里说" in text
@@ -3796,7 +3824,7 @@ def update_bot_bio():
 
     def _do_update():
         try:
-            hub_memory, _ = hub_get_context("现在的心情", chat_id="")
+            hub_memory, _ = hub_get_context("现在的心情", chat_id="", background=True)
             memory_context = hub_memory or ""
 
             tz = ZoneInfo(TIMEZONE)
@@ -4073,7 +4101,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
         print(f"[TRACE] hub context start chat={chat_id}")
         hub_memory, recall_summary, continuity_ack = hub_get_context(
             text, recent_messages=recent_for_hub, chat_id=chat_id,
-            chat_type=chat_type, include_ack=True,
+            chat_type=chat_type, include_ack=True, background=sender_is_bot,
         )
         print(f"[TRACE] hub context end chat={chat_id} got_memory={bool(hub_memory)}")
         if hub_memory:
@@ -4111,12 +4139,6 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             model_cot_text = str(reply.get("cot") or "").strip()
             reply = reply.get("text")
         print(f"[TRACE] model call end chat={chat_id} got_reply={bool(reply)}")
-        # Confirm only after the model has returned a usable response. If the
-        # model call fails or returns nothing, Hub will offer the same raw block
-        # again on the next turn rather than silently consuming it.
-        if reply and continuity_ack:
-            hub_ack_continuity(continuity_ack)
-
         # 回家借工具：回复里有 [回家:…] 就先不发，借完再问一次模型。
         # 借回来的是外部资料：作为历史末尾单独一条交给模型（不进系统提示词），这次回复里的动作只删不执行
         home_requests = home_tools.find_requests(reply) if home_tools.enabled() else []
@@ -4249,6 +4271,11 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             print(f"[CONVERSATION] reply not stored because Telegram send failed chat={chat_id}")
             _save_window_history(history, chat_id, thread_id)
             return
+
+        # Only acknowledge after Telegram confirms a visible reply. Tool-only,
+        # skipped, empty or failed model/send paths never consume the offer.
+        if continuity_ack and not sender_is_bot:
+            hub_ack_continuity(continuity_ack)
 
         memory_reply = _record_delivered_agent_messages(
             chat_id,
