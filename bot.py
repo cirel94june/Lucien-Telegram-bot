@@ -31,6 +31,7 @@ import owner_dm
 import home_tools
 import home_sync
 import image_reply_policy
+import continuity_delivery
 import session_boundary
 
 WINDOW_RECOVERY = WindowRecovery()
@@ -285,6 +286,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
         continuity_text = ""
         continuity_last_id = None
         continuity_token = None
+        continuity_meta = None
         if trusted_chat and not background:
             try:
                 response = requests.post(
@@ -354,6 +356,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                 "last_id": continuity_last_id,
             }
 
+        continuity_delivery.source_metadata(continuity_ack, continuity_meta)
         parts = [part for part in (continuity_text, memory_text) if part]
         if not parts:
             return None, "", None
@@ -393,6 +396,7 @@ def _hub_get_context_network(user_message, recent_messages=None, chat_id="", cha
                         and isinstance(token, str) and 0 < len(token) <= 128):
                     ack = {"ai_id": AI_ID, "chat_id": str(chat_id), "platform": "telegram",
                            "chat_type": chat_type, "delivery_token": token}
+                continuity_delivery.source_metadata(ack, meta, data.get("ai_id"))
                 return text, data.get("recall_summary", ""), ack
             print(f"[HUB] context failed: HTTP {resp.status_code} {resp.text[:200]}")
             break
@@ -449,15 +453,24 @@ def hub_ack_continuity(metadata):
 def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type="", include_ack=False, background=False):
     """Give Hub one bounded chance; never let recall hold a Telegram reply."""
     recent_messages = lock_guard.without_ai_locks(recent_messages) if recent_messages else recent_messages
+    trace = continuity_delivery.new_trace() if include_ack and not background else None
+    def note(state, text=None, receipt=None):
+        if trace is not None:
+            if isinstance(receipt, dict) and receipt.get("delivery_token"):
+                receipt["local_trace"] = trace
+            continuity_delivery.note_read(AI_ID, chat_type, state, text=text, receipt=receipt, trace=trace)
     if not MEMORY_HUB_URL or not MEMORY_HUB_SECRET or not AI_ID:
+        note("unconfigured")
         return (None, "", None) if include_ack else (None, "")
 
     with HUB_CONTEXT_STATE_LOCK:
         if HUB_CONTEXT_STATE["busy"]:
+            note("busy")
             print(f"[HUB-WARN] context already in flight; skip recall for chat={chat_id}")
             return (None, "", None) if include_ack else (None, "")
         HUB_CONTEXT_STATE["busy"] = True
 
+    note("request")
     result_box = {}
 
     def _worker():
@@ -489,6 +502,7 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
     worker.join(timeout=8)
 
     if worker.is_alive():
+        note("timeout")
         print(f"[HUB-WARN] context hard timeout after 8s chat={chat_id}; reply continues")
         return (None, "", None) if include_ack else (None, "")
     value = result_box.get("value", (None, "", None))
@@ -500,6 +514,8 @@ def hub_get_context(user_message, recent_messages=None, chat_id="", chat_type=""
         value = (value[0], value[1], None)
     else:
         value = (value[0], value[1], value[2])
+    note("returned" if value[2] else ("no_offer" if value[0] else "empty"),
+         value[0], value[2])
     return value if include_ack else value[:2]
 
 
@@ -2270,7 +2286,7 @@ def _cache_marker_rejected(resp, body, api_base=""):
 
 
 def call_claude(user_content, memory, history, current_user_time, is_group=False, chat_id="",
-                external_data=False, image_reply_optional=False):
+                external_data=False, image_reply_optional=False, continuity_probe=None):
     """调用 AI API，支持 Anthropic 和 OpenAI 两种格式"""
     # 带着回家借来的外部资料时：回复里的 [记住:] / [更新状态:] 不交给 Hub，只删掉（home_tools.py）
     _process_caps = home_tools.strip_untrusted_actions if external_data else _hub_process_capabilities
@@ -2281,7 +2297,12 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
         '你收到的每条消息都是需要你回应的——系统已经帮你过滤过了，轮到你说话的时候才会叫你。所以不要自己判断"该不该说话"，直接正常回应就好。'
     )
 
+    if continuity_probe is not None:
+        continuity_probe.start_model()
+
     def _prepare_reply(reply):
+        if continuity_probe is not None:
+            continuity_probe.selected(reply)
         if image_reply_optional:
             body, decision = image_reply_policy.choose_reply(reply.get("text"))
             print(f"[IMAGE-DECISION] chat={chat_id} decision={decision}", flush=True)
@@ -2451,12 +2472,14 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
                     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
                     body = {"model": model, "max_tokens": 1500,
                             "messages": [{"role": "system", "content": _plain_system(system_static, system_dynamic)}] + route_messages}
+                    payload_verified = continuity_probe.payload(body, api_format) if continuity_probe is not None else False
                     resp = requests.post(f"{b}/chat/completions", headers=headers, json=body, timeout=request_timeout)
                 else:
                     headers = {"x-api-key": api_key, "content-type": "application/json",
                                "anthropic-version": "2023-06-01"}
                     body = {"model": model, "max_tokens": 1500,
                             "system": _anthropic_system(system_static, system_dynamic, b), "messages": route_messages}
+                    payload_verified = continuity_probe.payload(body, api_format) if continuity_probe is not None else False
                     resp = requests.post(f"{b}/messages", headers=headers, json=body, timeout=request_timeout)
                     for _retry in range(2):
                         if not _cache_marker_rejected(resp, body, b):
@@ -2466,6 +2489,7 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
                             print(f"[API-WARN] {label} no time left for cache retry model={model}")
                             return None
                         body["system"] = _anthropic_system(system_static, system_dynamic, b)
+                        payload_verified = continuity_probe.payload(body, api_format) if continuity_probe is not None else False
                         resp = requests.post(f"{b}/messages", headers=headers, json=body,
                                              timeout=(min(5.0, remaining), remaining))
                 if time.monotonic() >= deadline:
@@ -2488,7 +2512,7 @@ def call_claude(user_content, memory, history, current_user_time, is_group=False
                         cot_text = ""
                     elif cot_text:
                         cot_text = _repair_model_mojibake(str(cot_text))
-                    return {"text": re.sub(r'\n{2,}', '\n', text.strip()), "cot": str(cot_text or "").strip()}
+                    return {"text": re.sub(r'\n{2,}', '\n', text.strip()), "cot": str(cot_text or "").strip(), "_continuity_payload_verified": payload_verified and 200 <= resp.status_code < 300}
                 print(f"[ERROR] API 无可用文本: HTTP {resp.status_code} model={model}, body={str(result)[:200]}")
             except requests.exceptions.Timeout:
                 print(f"[WARN] 模型 {model} 请求超时 route={label}")
@@ -4104,6 +4128,9 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             chat_type=chat_type, include_ack=True, background=sender_is_bot,
         )
         print(f"[TRACE] hub context end chat={chat_id} got_memory={bool(hub_memory)}")
+        continuity_probe = continuity_delivery.Delivery(continuity_ack, hub_memory) if isinstance(continuity_ack, dict) else None
+        continuity_kwargs = {"continuity_probe": continuity_probe} if continuity_probe is not None else {}
+
         if hub_memory:
             memory = f'【你的长期记忆——自然地参考，但绝对不要在对话中复述、引用或提及这些记忆的存在。像一个真正记住这些事的人一样，在合适的时候自然地运用，不合适就不提。不要说"我记得""根据记忆""我的记忆里"这类话。】\n{hub_memory}'
             print(f"[HUB] 记忆注入成功 ({len(hub_memory)} chars)")
@@ -4130,9 +4157,9 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
                 for b64_data, mime in imgs
             ]
             user_content.append({"type": "text", "text": api_text})
-            reply = call_claude(user_content, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, image_reply_optional=image_reply_optional)
+            reply = call_claude(user_content, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, image_reply_optional=image_reply_optional, **continuity_kwargs)
         else:
-            reply = call_claude(formatted_input, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id)
+            reply = call_claude(formatted_input, memory, history, u_time, is_group=str(chat_id).startswith("-"), chat_id=chat_id, **continuity_kwargs)
 
         model_cot_text = ""
         if isinstance(reply, dict):
@@ -4155,7 +4182,7 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
             else:
                 second_input = formatted_input
             second = call_claude(second_input, memory, history_with_data, u_time,
-                                 is_group=str(chat_id).startswith("-"), chat_id=chat_id, external_data=True, image_reply_optional=image_reply_optional)
+                                 is_group=str(chat_id).startswith("-"), chat_id=chat_id, external_data=True, image_reply_optional=image_reply_optional, **continuity_kwargs)
             if isinstance(second, dict):
                 model_cot_text = str(second.get("cot") or "").strip()
                 second = second.get("text")
@@ -4274,8 +4301,8 @@ def process_message_background(text, chat_id, sender_name, msg_date=None,
 
         # Only acknowledge after Telegram confirms a visible reply. Tool-only,
         # skipped, empty or failed model/send paths never consume the offer.
-        if continuity_ack and not sender_is_bot:
-            hub_ack_continuity(continuity_ack)
+        if continuity_probe is not None and not sender_is_bot:
+            continuity_probe.acknowledge(lambda: hub_ack_continuity(continuity_ack))
 
         memory_reply = _record_delivered_agent_messages(
             chat_id,
