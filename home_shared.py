@@ -18,7 +18,7 @@ import home_tools
 ID=re.compile(r"[1-9][0-9]{0,18}",re.ASCII)
 TOTAL_SECONDS=125
 MAX_BODY=512*1024
-MAX_IMAGE_BODY=4*1024*1024
+MAX_IMAGE_BODY=16*1024*1024
 
 class Refused(ValueError):
     pass
@@ -151,8 +151,8 @@ def generate(update,messages,*,transport=None):
             raise Refused("共享口粮只接收本轮图片")
         images=True
         blocks=m["content"]
-        if not 2<=len(blocks)<=5 or sum(isinstance(b,dict) and b.get("type")=="text" for b in blocks)!=1:
-            raise Refused("共享口粮本次最多接收四张图片")
+        if not 2<=len(blocks)<=11 or sum(isinstance(b,dict) and b.get("type")=="text" for b in blocks)!=1:
+            raise Refused("共享口粮图片组格式不符合 Telegram 原生相册")
         for b in blocks:
             if not isinstance(b,dict) or not ((set(b)=={"type","text"} and b["type"]=="text" and isinstance(b["text"],str)) or
               (set(b)=={"type","media_type","data"} and b["type"]=="_bot_image" and b["media_type"] in ("image/jpeg","image/png","image/webp") and isinstance(b["data"],str))):
